@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Multilingual Speech-to-Text</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+
+<div class="max-w-5xl mx-auto px-4 py-8">
+    <!-- Header -->
+    <header class="flex flex-col md:flex-row md:items-center md:justify-between border-b border-slate-800 pb-6 mb-8 gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-indigo-400">Real-Time Multilingual Speech-to-Text</h1>
+            <p class="text-sm text-slate-400 mt-1">Live Tamil, Hindi &amp; English (Tanglish / Hinglish) Transcription &amp; MySQL CRUD Dashboard</p>
+        </div>
+        <div class="flex items-center gap-3">
+            <select id="languageSelect" onchange="updateRecognitionLanguage()"
+                    class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500">
+                <option value="ta-IN" data-label="Tamil + English (Tanglish)">Tamil + English (Tanglish)</option>
+                <option value="ta-IN" data-label="Tamil (தமிழ்)">Tamil (தமிழ்)</option>
+                <option value="hi-IN" data-label="Hindi + English (Hinglish)">Hindi + English (Hinglish)</option>
+                <option value="en-IN" data-label="English (India)">English (India)</option>
+                <option value="hi-IN" data-label="Hindi (हिन्दी)">Hindi (हिन्दी)</option>
+            </select>
+            <button id="toggleMicBtn" onclick="toggleRecording()"
+                    class="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-medium px-5 py-2.5 rounded-lg transition">
+                <span id="micDot" class="w-2.5 h-2.5 rounded-full bg-white"></span>
+                <span id="micBtnText">Start Live Mic</span>
+            </button>
+        </div>
+    </header>
+
+    <!-- Live Transcription Console -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-6 mb-8">
+        <div class="flex items-center justify-between mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Speech Stream</span>
+            <span id="statusBadge" class="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-400">Idle</span>
+        </div>
+
+        <div id="liveTranscriptBox"
+             class="min-h-[110px] p-4 rounded-lg bg-slate-950 border border-slate-800 text-lg leading-relaxed text-slate-200">
+            <span id="finalSpan"></span><span id="interimSpan" class="text-indigo-400 italic"></span>
+            <p id="placeholderText" class="text-slate-600 text-base">Click "Start Live Mic" and speak in Tamil, Hindi, English, Tanglish, or Hinglish...</p>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 mt-4">
+            <label class="flex items-center gap-2 text-sm text-slate-400 cursor-pointer">
+                <input type="checkbox" id="autoSaveToggle" checked class="rounded bg-slate-800 border-slate-700 text-indigo-600">
+                Auto-save spoken sentences to MySQL
+            </label>
+            <div class="flex gap-2">
+                <button onclick="clearLiveBox()" class="px-3.5 py-1.5 text-sm rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">
+                    Clear Buffer
+                </button>
+                <button onclick="manualSaveCurrent()" class="px-4 py-1.5 text-sm rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium">
+                    Save to History
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <!-- Manual Entry & Search Bar -->
+    <section class="flex flex-col md:flex-row gap-3 mb-6">
+        <input id="manualInput" type="text" placeholder="Add a manual transcription note (Tamil / Hindi / English)..."
+               class="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:border-indigo-500">
+        <button onclick="createManualEntry()" class="bg-slate-800 hover:bg-slate-700 px-4 py-2.5 rounded-lg text-sm font-medium text-indigo-300">
+            + Add Entry
+        </button>
+        <input id="searchInput" type="text" oninput="loadTranscriptions()" placeholder="Search history..."
+               class="md:w-64 bg-slate-900 border border-slate-800 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:border-indigo-500">
+    </section>
+
+    <!-- Transcription History CRUD List -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-800 flex justify-between items-center">
+            <h2 class="font-semibold text-slate-200">Transcription History (MySQL)</h2>
+            <span id="recordCount" class="text-xs text-slate-400">0 records</span>
+        </div>
+        <div class="divide-y divide-slate-800" id="historyList"></div>
+    </section>
+</div>
+
+<script>
+    const API_BASE = '/api/transcriptions';
+    let recognition = null;
+    let isRecording = false;
+    let accumulatedFinal = '';
+    let socket = null;
+    let mediaRecorder = null;
+
+    function initSpeechRecognition() {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+            alert('Please use Google Chrome or Microsoft Edge for live speech recognition.');
+            return null;
+        }
+        const rec = new SpeechRecognition();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = document.getElementById('languageSelect').value;
+
+        rec.onresult = async (event) => {
+            document.getElementById('placeholderText').style.display = 'none';
+            let interim = '';
+            for (let i = event.resultIndex; i < event.results.length; i++) {
+                const transcript = event.results[i][0].transcript;
+                if (event.results[i].isFinal) {
+                    const cleanSentence = transcript.trim();
+                    accumulatedFinal += (accumulatedFinal ? ' ' : '') + cleanSentence;
+                    document.getElementById('finalSpan').textContent = accumulatedFinal;
+                    if (document.getElementById('autoSaveToggle').checked && cleanSentence) {
+                        await saveTranscription(cleanSentence, 'REALTIME_MIC');
+                    }
+                } else {
+                    interim += transcript;
+                }
+            }
+            document.getElementById('interimSpan').textContent = interim ? ' ' + interim : '';
+        };
+
+        rec.onerror = (e) => {
+            console.warn('Speech recognition error:', e.error);
+            if (e.error === 'not-allowed') stopRecording();
+        };
+
+        rec.onend = () => {
+            if (isRecording) {
+                try { rec.start(); } catch (_) {}
+            }
+        };
+
+        return rec;
+    }
+
+    function updateRecognitionLanguage() {
+        if (recognition) {
+            recognition.lang = document.getElementById('languageSelect').value;
+            if (isRecording) {
+                try { recognition.stop(); } catch (_) {}
+            }
+        }
+    }
+
+    async function toggleRecording() {
+        if (isRecording) stopRecording();
+        else await startRecording();
+    }
+
+    async function startRecording() {
+        recognition = initSpeechRecognition();
+        if (!recognition) return;
+
+        isRecording = true;
+        recognition.start();
+
+        try {
+            const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            socket = new WebSocket(`${proto}//${window.location.host}/ws/transcribe`);
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+            mediaRecorder.ondataavailable = (e) => {
+                if (e.data.size > 0 && socket && socket.readyState === WebSocket.OPEN) {
+                    socket.send(e.data);
+                }
+            };
+            mediaRecorder.start(3000);
+        } catch (_) {}
+
+        document.getElementById('micBtnText').textContent = 'Stop Listening';
+        document.getElementById('toggleMicBtn').classList.replace('bg-indigo-600', 'bg-rose-600');
+        document.getElementById('micDot').classList.add('animate-ping');
+        document.getElementById('statusBadge').textContent = 'Listening Live...';
+        document.getElementById('statusBadge').className = 'text-xs px-2.5 py-1 rounded-full bg-rose-500/20 text-rose-300';
+    }
+
+    function stopRecording() {
+        isRecording = false;
+        if (recognition) { try { recognition.stop(); } catch (_) {} }
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+            mediaRecorder.stop();
+            mediaRecorder.stream.getTracks().forEach(t => t.stop());
+        }
+        if (socket) { try { socket.close(); } catch (_) {} }
+
+        document.getElementById('micBtnText').textContent = 'Start Live Mic';
+        document.getElementById('toggleMicBtn').classList.replace('bg-rose-600', 'bg-indigo-600');
+        document.getElementById('micDot').classList.remove('animate-ping');
+        document.getElementById('statusBadge').textContent = 'Idle';
+        document.getElementById('statusBadge').className = 'text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-400';
+    }
+
+    function clearLiveBox() {
+        accumulatedFinal = '';
+        document.getElementById('finalSpan').textContent = '';
+        document.getElementById('interimSpan').textContent = '';
+        document.getElementById('placeholderText').style.display = 'block';
+    }
+
+    async function manualSaveCurrent() {
+        const text = (accumulatedFinal + ' ' + document.getElementById('interimSpan').textContent).trim();
+        if (!text) return;
+        await saveTranscription(text, 'REALTIME_MIC');
+        clearLiveBox();
+    }
+
+    async function createManualEntry() {
+        const input = document.getElementById('manualInput');
+        if (!input.value.trim()) return;
+        await saveTranscription(input.value.trim(), 'MANUAL');
+        input.value = '';
+    }
+
+    async function saveTranscription(content, sourceMode) {
+        const select = document.getElementById('languageSelect');
+        const languageLabel = select.options[select.selectedIndex].dataset.label;
+
+        const res = await fetch(API_BASE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content, languageMode: languageLabel, sourceMode })
+        });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            alert(err.error || 'Failed to save transcription.');
+            return;
+        }
+        await loadTranscriptions();
+    }
+
+    async function loadTranscriptions() {
+        const search = document.getElementById('searchInput').value;
+        const url = search ? `${API_BASE}?search=${encodeURIComponent(search)}` : API_BASE;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const items = await res.json();
+
+        document.getElementById('recordCount').textContent = `${items.length} record${items.length === 1 ? '' : 's'}`;
+        const list = document.getElementById('historyList');
+        list.innerHTML = items.length === 0
+            ? `<div class="p-8 text-center text-slate-500 text-sm">No transcriptions saved yet.</div>`
+            : items.map(item => `
+                <div class="p-5 hover:bg-slate-800/40 transition flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div class="flex-1">
+                        <p id="text-${item.id}" class="text-slate-100 text-base leading-relaxed">${escapeHtml(item.content)}</p>
+                        <div class="flex flex-wrap items-center gap-3 mt-2 text-xs text-slate-400">
+                            <span class="px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">${escapeHtml(item.languageMode)}</span>
+                            <span>${new Date(item.createdAt).toLocaleString()}</span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button onclick="speakText(${item.id}, '${escapeHtml(item.languageMode)}')"
+                                class="px-3 py-1.5 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300">
+                            Listen (TTS)
+                        </button>
+                        <button onclick="editItem(${item.id})"
+                                class="px-3 py-1.5 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300">
+                            Edit
+                        </button>
+                        <button onclick="deleteItem(${item.id})"
+                                class="px-3 py-1.5 text-xs rounded-lg bg-slate-800 hover:bg-rose-900/60 text-rose-300">
+                            Delete
+                        </button>
+                    </div>
+                </div>
+            `).join('');
+    }
+
+    async function editItem(id) {
+        const currentEl = document.getElementById(`text-${id}`);
+        const updated = prompt('Edit transcription text:', currentEl.textContent);
+        if (updated === null || !updated.trim()) return;
+
+        const res = await fetch(`${API_BASE}/${id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: updated.trim() })
+        });
+        if (!res.ok) {
+            alert('Failed to update transcription.');
+            return;
+        }
+        await loadTranscriptions();
+    }
+
+    async function deleteItem(id) {
+        if (!confirm('Delete this transcription record?')) return;
+        const res = await fetch(`${API_BASE}/${id}`, { method: 'DELETE' });
+        if (!res.ok) {
+            alert('Failed to delete transcription.');
+            return;
+        }
+        await loadTranscriptions();
+    }
+
+    function speakText(id, languageMode) {
+        const text = document.getElementById(`text-${id}`).textContent;
+        const utterance = new SpeechSynthesisUtterance(text);
+
+        if (languageMode && languageMode.toLowerCase().includes('tamil')) {
+            utterance.lang = 'ta-IN';
+        } else if (languageMode && languageMode.toLowerCase().includes('english (india)')) {
+            utterance.lang = 'en-IN';
+        } else {
+            utterance.lang = 'hi-IN';
+        }
+
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utterance);
+    }
+
+    function escapeHtml(str) {
+        return str.replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
+
+    loadTranscriptions();
+</script>
+</body>
+</html>
